@@ -1,5 +1,26 @@
-/target
-**/*.rs.bk
+# Build directories
+/build/
+/build-*/
+/out/
+/dist/
+
+# Qt Creator user settings
+CMakeLists.txt.user*
+*.pro.user*
+*.autosave
+
+# qmake / CMake generated files
+Makefile
+Makefile.Debug
+Makefile.Release
+.qmake.stash
+moc_*.cpp
+ui_*.h
+qrc_*.cpp
+
+# Binaries & artifacts
+*.o
+*.obj
 *.pdb
 *.part
 .DS_Store
