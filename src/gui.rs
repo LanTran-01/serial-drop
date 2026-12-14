@@ -47,19 +47,88 @@ enum GuiMessage {
 }
 
 pub fn run_gui() -> eframe::Result {
-    let options = eframe::NativeOptions {
+    #[allow(unused_mut)]
+    let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("uartdrop — Serial / COM Port File Transfer")
             .with_inner_size([760.0, 620.0])
             .with_min_inner_size([660.0, 520.0]),
+        centered: true,
         ..Default::default()
     };
+
+    #[cfg(windows)]
+    configure_windows_renderer(&mut options);
 
     eframe::run_native(
         "uartdrop",
         options,
         Box::new(|cc| Ok(Box::new(UartDropApp::new(cc)))),
     )
+}
+
+#[cfg(windows)]
+fn configure_windows_renderer(options: &mut eframe::NativeOptions) {
+    let force_glow = std::env::var("UARTDROP_RENDERER")
+        .map(|v| v.eq_ignore_ascii_case("glow") || v.eq_ignore_ascii_case("opengl"))
+        .unwrap_or(false);
+
+    if force_glow {
+        options.renderer = eframe::Renderer::Glow;
+        return;
+    }
+
+    // Use DirectX 12 via wgpu on Windows 10/11 (built into the OS, no OpenGL ICD needed)
+    // with automatic fallback to Microsoft WARP software rendering on VMs/RDP/basic GPUs.
+    options.renderer = eframe::Renderer::Wgpu;
+    options.wgpu_options.wgpu_setup = eframe::egui_wgpu::WgpuSetup::CreateNew(
+        eframe::egui_wgpu::WgpuSetupCreateNew {
+            instance_descriptor: eframe::wgpu::InstanceDescriptor {
+                backends: eframe::wgpu::Backends::from_env()
+                    .unwrap_or(eframe::wgpu::Backends::DX12),
+                flags: eframe::wgpu::InstanceFlags::from_build_config().with_env(),
+                backend_options: eframe::wgpu::BackendOptions::from_env_or_default(),
+            },
+            native_adapter_selector: Some(Arc::new(select_windows_wgpu_adapter)),
+            device_descriptor: Arc::new(|adapter| eframe::wgpu::DeviceDescriptor {
+                label: Some("uartdrop wgpu device"),
+                required_features: eframe::wgpu::Features::default(),
+                required_limits: eframe::wgpu::Limits::downlevel_defaults()
+                    .using_resolution(adapter.limits()),
+                memory_hints: eframe::wgpu::MemoryHints::default(),
+            }),
+            ..Default::default()
+        },
+    );
+}
+
+#[cfg(windows)]
+fn select_windows_wgpu_adapter(
+    adapters: &[eframe::wgpu::Adapter],
+    surface: Option<&eframe::wgpu::Surface<'_>>,
+) -> Result<eframe::wgpu::Adapter, String> {
+    let mut compatible: Vec<&eframe::wgpu::Adapter> = adapters
+        .iter()
+        .filter(|a| surface.is_none_or(|s| a.is_surface_supported(s)))
+        .collect();
+
+    if compatible.is_empty() {
+        return Err(format!(
+            "No surface-compatible DirectX 12 graphics adapter found among {} adapter(s).",
+            adapters.len()
+        ));
+    }
+
+    // Prefer hardware GPUs, then virtual GPUs, then CPU (Microsoft WARP software rasterizer).
+    compatible.sort_by_key(|a| match a.get_info().device_type {
+        eframe::wgpu::DeviceType::IntegratedGpu => 0,
+        eframe::wgpu::DeviceType::DiscreteGpu => 1,
+        eframe::wgpu::DeviceType::VirtualGpu => 2,
+        eframe::wgpu::DeviceType::Other => 3,
+        eframe::wgpu::DeviceType::Cpu => 4,
+    });
+
+    Ok(compatible[0].clone())
 }
 
 struct UartDropApp {

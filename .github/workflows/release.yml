@@ -100,7 +100,7 @@ jobs:
           cp "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" "dist/${{ matrix.artifact }}"
           ls -lh "dist/${{ matrix.artifact }}"
 
-      - name: Verify embedded Windows asInvoker manifest
+      - name: Verify embedded Windows asInvoker manifest and static CRT
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
@@ -110,7 +110,11 @@ jobs:
             Write-Error "Embedded Windows asInvoker manifest not found in binary!"
             exit 1
           }
-          Write-Host "Verified embedded asInvoker manifest in dist/${{ matrix.artifact }}."
+          if ($text -match 'VCRUNTIME140\.dll') {
+            Write-Error "Binary dynamically depends on VCRUNTIME140.dll! Static CRT (+crt-static) failed."
+            exit 1
+          }
+          Write-Host "Verified embedded asInvoker manifest and static CRT in dist/${{ matrix.artifact }}."
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
