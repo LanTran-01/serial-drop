@@ -1,6 +1,6 @@
 [package]
 name = "uartdrop"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Lightweight, portable cross-platform point-to-point file transfer strictly over standard OS serial/COM ports"
 license = "MIT"
