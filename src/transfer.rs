@@ -396,6 +396,18 @@ fn send_and_await_ack<T: Read + Write>(
         }
 
         if attempt > 0 {
+            // Drain any stale duplicate NACKs / trailing line noise from the previous attempt
+            // so back-to-back retries cannot collide on the wire.
+            reader.drain_until_quiet(
+                Duration::from_millis(25),
+                Duration::from_millis(120),
+                cancel,
+            );
+            if cancel.load(Ordering::Relaxed) {
+                let _ = write_packet(reader.get_mut(), &Packet::cancel(packet.seq), true);
+                return Err(TransferError::Cancelled);
+            }
+
             *total_retries += 1;
             emit(
                 events,
@@ -584,6 +596,9 @@ pub fn receive_file<T: Read + Write>(
     let eof_seq = meta.total_chunks().saturating_add(1);
     let mut bytes_written = 0u64;
     let mut retries = 0u32;
+    let mut seq_retries = 0u32;
+    let mut last_nack_sent: Option<(u32, Instant)> = None;
+    let nack_cooldown = (config.frame_inactivity_timeout / 4).max(Duration::from_millis(20));
 
     loop {
         if cancel.load(Ordering::Relaxed) {
@@ -615,6 +630,13 @@ pub fn receive_file<T: Read + Write>(
                         if dup_meta == meta {
                             retries += 1;
                             last_activity = Instant::now();
+                            emit(
+                                events,
+                                TransferEvent::Log(
+                                    "Received duplicate META (sender missed ACK 0); re-sending ACK(0)..."
+                                        .to_string(),
+                                ),
+                            );
                             write_packet(reader.get_mut(), &Packet::ack(0), false)?;
                         }
                     }
@@ -643,6 +665,8 @@ pub fn receive_file<T: Read + Write>(
                         }
                         bytes_written = new_total;
                         expected_seq += 1;
+                        seq_retries = 0;
+                        last_nack_sent = None;
                         last_activity = Instant::now();
 
                         write_packet(reader.get_mut(), &Packet::ack(pkt.seq), false)?;
@@ -746,6 +770,13 @@ pub fn receive_file<T: Read + Write>(
                 }
                 PacketType::Cancel => {
                     drop(writer.take());
+                    emit(
+                        events,
+                        TransferEvent::Log(
+                            "Remote peer cancelled the transfer (check sender log for details)."
+                                .to_string(),
+                        ),
+                    );
                     emit(events, TransferEvent::Cancelled);
                     return Err(TransferError::RemoteCancelled);
                 }
@@ -758,12 +789,23 @@ pub fn receive_file<T: Read + Write>(
                 _ => {}
             },
             Err(ProtocolError::CorruptFrame(reason)) => {
+                // If a single corrupted burst contained stray 0x00 bytes, FrameReader splits it
+                // into several fragments arriving milliseconds apart. Suppress duplicate NACKs
+                // during the cooldown window so we don't trigger a sender NACK storm.
+                let recently_nacked = last_nack_sent
+                    .is_some_and(|(seq, at)| seq == expected_seq && at.elapsed() < nack_cooldown);
+                if recently_nacked {
+                    continue;
+                }
+
                 retries += 1;
+                seq_retries += 1;
+                last_nack_sent = Some((expected_seq, Instant::now()));
                 emit(
                     events,
                     TransferEvent::Retry {
                         seq: expected_seq,
-                        attempt: retries,
+                        attempt: seq_retries,
                         max_retries: config.max_retries,
                         reason: reason.clone(),
                     },
@@ -778,12 +820,14 @@ pub fn receive_file<T: Read + Write>(
             }
             Err(ProtocolError::FrameTimeout) => {
                 retries += 1;
+                seq_retries += 1;
+                last_nack_sent = Some((expected_seq, Instant::now()));
                 let reason = "incomplete frame timed out".to_string();
                 emit(
                     events,
                     TransferEvent::Retry {
                         seq: expected_seq,
-                        attempt: retries,
+                        attempt: seq_retries,
                         max_retries: config.max_retries,
                         reason: reason.clone(),
                     },
@@ -1437,5 +1481,51 @@ mod tests {
         assert!(matches!(send_err, TransferError::RemoteCancelled));
         assert!(!dst_dir.path().join("recv_cancel.bin").exists());
         assert!(!dst_dir.path().join("recv_cancel.bin.part").exists());
+    }
+
+    #[test]
+    fn corrupt_burst_with_multiple_zero_delimiters_does_not_nack_storm() {
+        let src_dir = TempDir::new().unwrap();
+        let dst_dir = TempDir::new().unwrap();
+        let payload = deterministic_random_bytes(20_000, 0x55aa_1122_3344_7788);
+        let src_file = src_dir.path().join("nack_storm_test.bin");
+        fs::write(&src_file, &payload).unwrap();
+
+        // Split the first DATA frame (frame #2) into 7 corrupt COBS fragments using stray
+        // 0x00 bytes (simulating UART framing errors / RX FIFO overrun on a noisy link).
+        let mut frame_num = 0usize;
+        let split_fault = Box::new(move |input: &[u8], out: &mut Vec<u8>| {
+            out.extend_from_slice(input);
+            if input.len() > 100 {
+                frame_num += 1;
+                if frame_num == 2 {
+                    for k in 1..=6 {
+                        let idx = (out.len() * k) / 7;
+                        out[idx] = 0x00;
+                    }
+                }
+            }
+        });
+
+        let (sender_pipe, receiver_pipe) = make_pipe_pair(256, 256, Some(split_fault), None);
+        let cfg = fast_test_config();
+        let (tx_s, _rx_s) = mpsc::channel();
+        let (tx_r, _rx_r) = mpsc::channel();
+        let cancel_s = Arc::new(AtomicBool::new(false));
+        let cancel_r = Arc::new(AtomicBool::new(false));
+
+        let dst_path = dst_dir.path().to_path_buf();
+        let cfg_r = cfg.clone();
+        let recv_handle =
+            thread::spawn(move || receive_file(receiver_pipe, &dst_path, &cfg_r, &tx_r, &cancel_r));
+
+        let send_res = send_file(sender_pipe, &src_file, &cfg, &tx_s, &cancel_s).unwrap();
+        let recv_res = recv_handle.join().unwrap().unwrap();
+
+        assert_eq!(send_res.sha256, recv_res.sha256);
+        assert_eq!(fs::read(&recv_res.path).unwrap(), payload);
+        // Must recover cleanly in 1 retry instead of NACK-storming all 5 retries!
+        assert_eq!(send_res.retries, 1, "expected single clean retry, got {}", send_res.retries);
+        assert_eq!(recv_res.retries, 1, "expected debounced single NACK, got {}", recv_res.retries);
     }
 }

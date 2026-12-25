@@ -37,7 +37,7 @@ enum Command {
         /// Serial/COM port name (e.g. COM3, /dev/ttyUSB0)
         #[arg(short, long)]
         port: String,
-        /// Baud rate (default: 921600)
+        /// Baud rate (default: 115200)
         #[arg(short, long, default_value_t = DEFAULT_BAUD_RATE)]
         baud: u32,
         /// Chunk size in bytes (64..=16384, default: 4096)
@@ -57,7 +57,7 @@ enum Command {
         /// Serial/COM port name (e.g. COM3, /dev/ttyUSB0)
         #[arg(short, long)]
         port: String,
-        /// Baud rate (default: 921600)
+        /// Baud rate (default: 115200)
         #[arg(short, long, default_value_t = DEFAULT_BAUD_RATE)]
         baud: u32,
         /// Destination directory (defaults to current working directory)

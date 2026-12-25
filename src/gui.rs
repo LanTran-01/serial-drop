@@ -8,14 +8,15 @@ use std::time::Duration;
 
 use eframe::egui;
 
-use crate::protocol::{format_sha256, DEFAULT_CHUNK_SIZE};
+use crate::protocol::format_sha256;
 use crate::serial_io::{list_ports, open_port, PortEntry, SerialConfig, BAUD_RATES, DEFAULT_BAUD_RATE};
 use crate::transfer::{
     compute_file_sha256, receive_file, send_file, TransferConfig, TransferEvent,
 };
 
 const MAX_LOG_LINES: usize = 500;
-const CHUNK_SIZE_OPTIONS: &[u16] = &[4096, 8192, 16384];
+const DEFAULT_GUI_CHUNK_SIZE: u16 = 1024;
+const CHUNK_SIZE_OPTIONS: &[u16] = &[512, 1024, 2048, 4096, 8192, 16384];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AppMode {
@@ -181,7 +182,7 @@ impl UartDropApp {
             ports: Vec::new(),
             selected_port: String::new(),
             baud_rate: DEFAULT_BAUD_RATE,
-            rts_cts: true,
+            rts_cts: false,
             mode: AppMode::Send,
 
             selected_file: None,
@@ -189,7 +190,7 @@ impl UartDropApp {
             selected_file_sha256: None,
             hashing_preview: false,
             preview_cancel: Arc::new(AtomicBool::new(false)),
-            chunk_size: DEFAULT_CHUNK_SIZE,
+            chunk_size: DEFAULT_GUI_CHUNK_SIZE,
 
             dest_dir: default_dir,
             incoming_filename: None,
@@ -584,7 +585,7 @@ impl UartDropApp {
                 });
 
             ui.checkbox(&mut self.rts_cts, "RTS/CTS")
-                .on_hover_text("Enable hardware RTS/CTS flow control (recommended at high baud rates)");
+                .on_hover_text("Enable hardware RTS/CTS flow control (only for 5-wire cables with RTS/CTS connected; keep OFF for 3-wire TX/RX/GND adapters)");
 
             ui.separator();
 

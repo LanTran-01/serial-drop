@@ -3,13 +3,21 @@ use std::time::Duration;
 use serialport::{ClearBuffer, DataBits, FlowControl, Parity, SerialPort, SerialPortType, StopBits};
 
 /// Standard baud rate presets shown in the UI and supported by the CLI.
-pub const BAUD_RATES: &[u32] = &[115_200, 460_800, 921_600, 1_500_000, 3_000_000];
+pub const BAUD_RATES: &[u32] = &[115_200, 230_400, 460_800, 921_600, 1_500_000, 3_000_000];
 
-/// Default baud rate for transfers.
-pub const DEFAULT_BAUD_RATE: u32 = 921_600;
+/// Default baud rate for transfers (universally reliable across USB-UART adapters).
+pub const DEFAULT_BAUD_RATE: u32 = 115_200;
 
 /// Short per-read timeout so background loops check cancellation flags responsively.
 pub const DEFAULT_PORT_READ_TIMEOUT: Duration = Duration::from_millis(100);
+
+/// Write timeout on Windows COM ports (long enough for max-size chunks even at 115200 baud).
+#[cfg(windows)]
+const WINDOWS_WRITE_TIMEOUT_MS: u32 = 5_000;
+
+/// OS driver RX/TX queue size requested on Windows COM ports (prevents FIFO/driver overruns).
+#[cfg(windows)]
+const WINDOWS_COMM_QUEUE_BYTES: u32 = 65_536;
 
 /// Discovered OS serial/COM port entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,16 +96,65 @@ pub fn open_port(cfg: &SerialConfig) -> Result<Box<dyn SerialPort>, serialport::
         FlowControl::None
     };
 
-    let port = serialport::new(&cfg.port_name, cfg.baud_rate)
+    let builder = serialport::new(&cfg.port_name, cfg.baud_rate)
         .data_bits(DataBits::Eight)
         .parity(Parity::None)
         .stop_bits(StopBits::One)
         .flow_control(flow)
-        .timeout(cfg.read_timeout)
-        .open()?;
+        .timeout(cfg.read_timeout);
+
+    #[cfg(windows)]
+    let port: Box<dyn SerialPort> = {
+        let native = builder.open_native()?;
+        configure_windows_comm_buffers(&native, cfg.read_timeout);
+        Box::new(native)
+    };
+
+    #[cfg(not(windows))]
+    let port = builder.open()?;
 
     // Flush any stale bytes lingering in OS UART buffers (ignore if unsupported).
     let _ = port.clear(ClearBuffer::All);
 
     Ok(port)
+}
+
+#[cfg(windows)]
+fn configure_windows_comm_buffers(port: &serialport::COMPort, read_timeout: Duration) {
+    use std::os::windows::io::AsRawHandle;
+
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    struct CommTimeouts {
+        ReadIntervalTimeout: u32,
+        ReadTotalTimeoutMultiplier: u32,
+        ReadTotalTimeoutConstant: u32,
+        WriteTotalTimeoutMultiplier: u32,
+        WriteTotalTimeoutConstant: u32,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetupComm(h_file: *mut core::ffi::c_void, dw_in_queue: u32, dw_out_queue: u32) -> i32;
+        fn SetCommTimeouts(h_file: *mut core::ffi::c_void, timeouts: *const CommTimeouts) -> i32;
+    }
+
+    let handle = port.as_raw_handle();
+    let read_ms = read_timeout.as_millis().clamp(1, u32::MAX as u128) as u32;
+
+    // Best-effort: expand OS RX/TX driver queues to 64 KiB to prevent buffer overruns
+    // on asymmetric USB-UART adapters and set a generous 5s write timeout while keeping
+    // the short 100ms read timeout for responsive cancellation.
+    // SAFETY: `handle` is an open Win32 COM port HANDLE owned by `port`.
+    unsafe {
+        SetupComm(handle, WINDOWS_COMM_QUEUE_BYTES, WINDOWS_COMM_QUEUE_BYTES);
+        let timeouts = CommTimeouts {
+            ReadIntervalTimeout: u32::MAX,
+            ReadTotalTimeoutMultiplier: u32::MAX,
+            ReadTotalTimeoutConstant: read_ms,
+            WriteTotalTimeoutMultiplier: 0,
+            WriteTotalTimeoutConstant: WINDOWS_WRITE_TIMEOUT_MS,
+        };
+        SetCommTimeouts(handle, &timeouts);
+    }
 }

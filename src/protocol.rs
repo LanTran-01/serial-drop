@@ -475,6 +475,15 @@ impl<R> FrameReader<R> {
         self.frame_overflow = false;
     }
 
+    /// Discard all unread buffered bytes and partial frames (used before retransmitting
+    /// so duplicate stale NACKs cannot trigger a retry storm).
+    pub fn clear_all_buffers(&mut self) {
+        self.rx_buf.clear();
+        self.rx_pos = 0;
+        self.frame_buf.clear();
+        self.frame_overflow = false;
+    }
+
     /// Try to extract and decode a complete `0x00`-delimited frame from already-buffered bytes.
     fn try_pop_buffered_frame(&mut self) -> Option<Result<Packet, ProtocolError>> {
         while self.rx_pos < self.rx_buf.len() {
@@ -587,6 +596,42 @@ impl<R: Read> FrameReader<R> {
                     continue;
                 }
                 Err(err) => return Err(ProtocolError::Io(err)),
+            }
+        }
+    }
+
+    /// Discard buffered and incoming stale bytes until the line stays quiet for `quiet_window`
+    /// or `max_wait` elapses. Useful on sender retry to prevent stale duplicate NACK storms.
+    pub fn drain_until_quiet(
+        &mut self,
+        quiet_window: Duration,
+        max_wait: Duration,
+        cancel: &AtomicBool,
+    ) {
+        self.clear_all_buffers();
+        let start = Instant::now();
+        let mut last_rx = start;
+        let mut tmp = [0u8; 1024];
+
+        while start.elapsed() < max_wait && !cancel.load(Ordering::Relaxed) {
+            match self.inner.read(&mut tmp) {
+                Ok(0) => break,
+                Ok(_) => {
+                    last_rx = Instant::now();
+                }
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::TimedOut
+                            | io::ErrorKind::WouldBlock
+                            | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    if last_rx.elapsed() >= quiet_window {
+                        break;
+                    }
+                }
+                Err(_) => break,
             }
         }
     }
