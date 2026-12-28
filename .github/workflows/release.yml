@@ -47,29 +47,30 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
 
   build:
-    name: Build Release (${{ matrix.artifact }})
+    name: Build Release (${{ matrix.label }})
     needs: test
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    continue-on-error: ${{ matrix.optional == true }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
+          - label: windows-x86_64
+            os: windows-latest
+            targets: x86_64-pc-windows-msvc
             bin_name: uartdrop.exe
-            artifact: uartdrop-windows-x86_64.exe
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
+            optional: false
+          - label: linux-x86_64
+            os: ubuntu-latest
+            targets: x86_64-unknown-linux-gnu
             bin_name: uartdrop
-            artifact: uartdrop-linux-x86_64
-          - os: macos-latest
-            target: aarch64-apple-darwin
+            optional: false
+          - label: macos-universal
+            os: macos-latest
+            targets: aarch64-apple-darwin x86_64-apple-darwin
             bin_name: uartdrop
-            artifact: uartdrop-macos-aarch64
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            bin_name: uartdrop
-            artifact: uartdrop-macos-x86_64
+            optional: true
 
     steps:
       - uses: actions/checkout@v4
@@ -83,28 +84,35 @@ jobs:
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.targets }}
 
       - name: Cache Cargo registry & target
         uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.target }}
+          key: ${{ matrix.label }}
 
-      - name: Build release binary
-        run: cargo build --release --target ${{ matrix.target }}
-
-      - name: Stage portable binary
+      - name: Build and stage portable binaries
         shell: bash
         run: |
           mkdir -p dist
-          cp "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" "dist/${{ matrix.artifact }}"
-          ls -lh "dist/${{ matrix.artifact }}"
+          for target in ${{ matrix.targets }}; do
+            cargo build --release --target "$target"
+            case "$target" in
+              x86_64-pc-windows-msvc)   artifact="uartdrop-windows-x86_64.exe" ;;
+              x86_64-unknown-linux-gnu) artifact="uartdrop-linux-x86_64" ;;
+              aarch64-apple-darwin)     artifact="uartdrop-macos-aarch64" ;;
+              x86_64-apple-darwin)      artifact="uartdrop-macos-x86_64" ;;
+              *) echo "Unknown target: $target"; exit 1 ;;
+            esac
+            cp "target/${target}/release/${{ matrix.bin_name }}" "dist/${artifact}"
+            ls -lh "dist/${artifact}"
+          done
 
       - name: Verify embedded Windows asInvoker manifest and static CRT
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $bytes = [System.IO.File]::ReadAllBytes("dist/${{ matrix.artifact }}")
+          $bytes = [System.IO.File]::ReadAllBytes("dist/uartdrop-windows-x86_64.exe")
           $text = [System.Text.Encoding]::ASCII.GetString($bytes)
           if ($text -notmatch 'level="asInvoker"') {
             Write-Error "Embedded Windows asInvoker manifest not found in binary!"
@@ -114,19 +122,19 @@ jobs:
             Write-Error "Binary dynamically depends on VCRUNTIME140.dll! Static CRT (+crt-static) failed."
             exit 1
           }
-          Write-Host "Verified embedded asInvoker manifest and static CRT in dist/${{ matrix.artifact }}."
+          Write-Host "Verified embedded asInvoker manifest and static CRT in dist/uartdrop-windows-x86_64.exe."
 
-      - name: Upload build artifact
+      - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.artifact }}
-          path: dist/${{ matrix.artifact }}
+          name: ${{ matrix.label }}
+          path: dist/uartdrop-*
           if-no-files-found: error
 
   release:
     name: Publish GitHub Release
-    needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [test, build]
+    if: always() && startsWith(github.ref, 'refs/tags/v') && needs.test.result == 'success' && needs.build.result != 'failure'
     runs-on: ubuntu-latest
 
     steps:
@@ -135,6 +143,12 @@ jobs:
         with:
           path: release-assets
           merge-multiple: true
+
+      - name: Verify required Windows and Linux binaries are present
+        run: |
+          test -f release-assets/uartdrop-windows-x86_64.exe
+          test -f release-assets/uartdrop-linux-x86_64
+          ls -lh release-assets/
 
       - name: Generate SHA-256 checksums
         working-directory: release-assets
