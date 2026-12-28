@@ -3,7 +3,7 @@ use std::time::Duration;
 use serialport::{ClearBuffer, DataBits, FlowControl, Parity, SerialPort, SerialPortType, StopBits};
 
 /// Standard baud rate presets shown in the UI and supported by the CLI.
-pub const BAUD_RATES: &[u32] = &[115_200, 230_400, 460_800, 921_600, 1_500_000, 3_000_000];
+pub const BAUD_RATES: &[u32] = &[57_600, 115_200, 230_400, 460_800, 921_600, 1_500_000, 3_000_000];
 
 /// Default baud rate for transfers (universally reliable across USB-UART adapters).
 pub const DEFAULT_BAUD_RATE: u32 = 115_200;

@@ -16,7 +16,7 @@ use crate::transfer::{
 
 const MAX_LOG_LINES: usize = 500;
 const DEFAULT_GUI_CHUNK_SIZE: u16 = 1024;
-const CHUNK_SIZE_OPTIONS: &[u16] = &[512, 1024, 2048, 4096, 8192, 16384];
+const CHUNK_SIZE_OPTIONS: &[u16] = &[128, 256, 512, 1024, 2048, 4096, 8192, 16384];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AppMode {
@@ -51,7 +51,11 @@ pub fn run_gui() -> eframe::Result {
     #[allow(unused_mut)]
     let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("uartdrop — Serial / COM Port File Transfer")
+            .with_title(concat!(
+                "uartdrop v",
+                env!("CARGO_PKG_VERSION"),
+                " — Serial / COM Port File Transfer"
+            ))
             .with_inner_size([760.0, 620.0])
             .with_min_inner_size([660.0, 520.0]),
         centered: true,
