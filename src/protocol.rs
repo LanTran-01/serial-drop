@@ -424,6 +424,28 @@ pub fn format_sha256(digest: &[u8; 32]) -> String {
     out
 }
 
+/// Optional software TX pacing for 3-wire USB-UART adapters without RTS/CTS hardware flow control.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TxPacing {
+    /// Maximum bytes written per burst before pausing (`0` disables pacing).
+    pub burst_bytes: usize,
+    /// Inter-burst pause allowing small hardware RX FIFOs (e.g. FTDI 128 B / 62 B USB packets) to drain.
+    pub burst_delay: Duration,
+}
+
+impl TxPacing {
+    /// Safe pacing tuned for 3-wire USB-UART adapters (60-byte burst fits inside a single
+    /// 62-byte FTDI USB packet; 1.5 ms pause exceeds the 1 ms USB Full-Speed polling interval).
+    pub const SAFE_3WIRE: Self = Self {
+        burst_bytes: 60,
+        burst_delay: Duration::from_micros(1500),
+    };
+
+    pub fn is_enabled(self) -> bool {
+        self.burst_bytes > 0 && !self.burst_delay.is_zero()
+    }
+}
+
 /// Write a COBS-framed packet to `writer` and flush.
 ///
 /// If `prepend_sync` is true, a leading `0x00` delimiter is emitted first to flush any
@@ -439,6 +461,52 @@ pub fn write_packet<W: Write>(
     }
     writer.write_all(&frame)?;
     writer.flush()?;
+    Ok(())
+}
+
+/// Write a COBS-framed packet with optional sub-millisecond/millisecond TX burst pacing.
+pub fn write_packet_paced<W: Write>(
+    writer: &mut W,
+    packet: &Packet,
+    prepend_sync: bool,
+    pacing: TxPacing,
+    cancel: &AtomicBool,
+) -> Result<(), ProtocolError> {
+    if !pacing.is_enabled() {
+        return write_packet(writer, packet, prepend_sync);
+    }
+
+    let frame = packet.encode_frame()?;
+    let mut wire = Vec::with_capacity(frame.len() + usize::from(prepend_sync));
+    if prepend_sync {
+        wire.push(FRAME_DELIMITER);
+    }
+    wire.extend_from_slice(&frame);
+
+    let mut chunks = wire.chunks(pacing.burst_bytes).peekable();
+    while let Some(chunk) = chunks.next() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(ProtocolError::Cancelled);
+        }
+        writer.write_all(chunk)?;
+        writer.flush()?;
+        if chunks.peek().is_some() {
+            wait_precise(pacing.burst_delay, cancel)?;
+        }
+    }
+    Ok(())
+}
+
+fn wait_precise(dur: Duration, cancel: &AtomicBool) -> Result<(), ProtocolError> {
+    let target = Instant::now() + dur;
+    // Spin-yield for short pacing intervals so Windows's 15.6 ms default sleep timer
+    // granularity does not throttle throughput.
+    while Instant::now() < target {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(ProtocolError::Cancelled);
+        }
+        std::thread::yield_now();
+    }
     Ok(())
 }
 

@@ -10,19 +10,20 @@ use std::time::{Duration, Instant};
 use sha2::{Digest, Sha256};
 
 use crate::protocol::{
-    format_sha256, sanitize_filename, write_packet, FrameReader, MetaPayload, Packet, PacketType,
-    ProtocolError, DEFAULT_CHUNK_SIZE, MAX_CHUNK_SIZE, MIN_CHUNK_SIZE,
+    format_sha256, sanitize_filename, write_packet, write_packet_paced, FrameReader, MetaPayload,
+    Packet, PacketType, ProtocolError, TxPacing, DEFAULT_CHUNK_SIZE, MAX_CHUNK_SIZE,
+    MIN_CHUNK_SIZE,
 };
 
 /// Default maximum retries per packet before aborting cleanly.
-pub const DEFAULT_MAX_RETRIES: u32 = 5;
+pub const DEFAULT_MAX_RETRIES: u32 = 10;
 
 /// Tunable transfer parameters.
 #[derive(Debug, Clone)]
 pub struct TransferConfig {
     /// Data chunk size in bytes (`64..=16384`, default `4096`).
     pub chunk_size: u16,
-    /// Maximum retries per frame before aborting (default `5`).
+    /// Maximum retries per frame before aborting (default `10`).
     pub max_retries: u32,
     /// Timeout waiting for `ACK`/`NACK` on each `META`/`DATA` attempt.
     pub ack_timeout: Duration,
@@ -32,6 +33,8 @@ pub struct TransferConfig {
     pub frame_inactivity_timeout: Duration,
     /// Max total silence during an active receive before aborting and removing `.part`.
     pub receiver_idle_timeout: Duration,
+    /// Optional software TX burst pacing for 3-wire USB-UART links without RTS/CTS.
+    pub tx_pacing: TxPacing,
 }
 
 impl Default for TransferConfig {
@@ -43,6 +46,7 @@ impl Default for TransferConfig {
             eof_timeout: Duration::from_secs(30),
             frame_inactivity_timeout: Duration::from_millis(750),
             receiver_idle_timeout: Duration::from_secs(20),
+            tx_pacing: TxPacing::default(),
         }
     }
 }
@@ -276,6 +280,7 @@ pub fn send_file<T: Read + Write>(
         config.ack_timeout,
         config.max_retries,
         true,
+        config.tx_pacing,
         &mut total_retries,
         events,
         cancel,
@@ -314,6 +319,7 @@ pub fn send_file<T: Read + Write>(
             config.ack_timeout,
             config.max_retries,
             false,
+            config.tx_pacing,
             &mut total_retries,
             events,
             cancel,
@@ -349,6 +355,7 @@ pub fn send_file<T: Read + Write>(
         config.eof_timeout,
         config.max_retries,
         false,
+        config.tx_pacing,
         &mut total_retries,
         events,
         cancel,
@@ -383,6 +390,7 @@ fn send_and_await_ack<T: Read + Write>(
     ack_timeout: Duration,
     max_retries: u32,
     initial_sync: bool,
+    tx_pacing: TxPacing,
     total_retries: &mut u32,
     events: &Sender<TransferEvent>,
     cancel: &AtomicBool,
@@ -418,17 +426,17 @@ fn send_and_await_ack<T: Read + Write>(
                     reason: last_reason.clone(),
                 },
             );
-            emit(
-                events,
-                TransferEvent::Log(format!(
-                    "Retrying seq={} ({attempt}/{max_retries}): {last_reason}",
-                    packet.seq
-                )),
-            );
         }
 
         let prepend_sync = initial_sync || attempt > 0;
-        write_packet(reader.get_mut(), packet, prepend_sync)?;
+        if let Err(err) = write_packet_paced(reader.get_mut(), packet, prepend_sync, tx_pacing, cancel)
+        {
+            if matches!(err, ProtocolError::Cancelled) {
+                let _ = write_packet(reader.get_mut(), &Packet::cancel(packet.seq), true);
+                return Err(TransferError::Cancelled);
+            }
+            return Err(TransferError::Protocol(err));
+        }
 
         let deadline = Instant::now() + ack_timeout;
         loop {
@@ -810,12 +818,6 @@ pub fn receive_file<T: Read + Write>(
                         reason: reason.clone(),
                     },
                 );
-                emit(
-                    events,
-                    TransferEvent::Log(format!(
-                        "Corrupt frame for seq={expected_seq} ({reason}); sending NACK"
-                    )),
-                );
                 write_packet(reader.get_mut(), &Packet::nack(expected_seq, reason), false)?;
             }
             Err(ProtocolError::FrameTimeout) => {
@@ -831,12 +833,6 @@ pub fn receive_file<T: Read + Write>(
                         max_retries: config.max_retries,
                         reason: reason.clone(),
                     },
-                );
-                emit(
-                    events,
-                    TransferEvent::Log(format!(
-                        "Incomplete frame timed out for seq={expected_seq}; sending NACK"
-                    )),
                 );
                 write_packet(reader.get_mut(), &Packet::nack(expected_seq, reason), false)?;
             }
@@ -1001,6 +997,7 @@ mod tests {
             eof_timeout: Duration::from_secs(5),
             frame_inactivity_timeout: Duration::from_millis(80),
             receiver_idle_timeout: Duration::from_secs(5),
+            tx_pacing: TxPacing::default(),
         }
     }
 
@@ -1527,5 +1524,40 @@ mod tests {
         // Must recover cleanly in 1 retry instead of NACK-storming all 5 retries!
         assert_eq!(send_res.retries, 1, "expected single clean retry, got {}", send_res.retries);
         assert_eq!(recv_res.retries, 1, "expected debounced single NACK, got {}", recv_res.retries);
+    }
+
+    #[test]
+    fn paced_transfer_succeeds_byte_for_byte() {
+        let src_dir = TempDir::new().unwrap();
+        let dst_dir = TempDir::new().unwrap();
+        let payload = deterministic_random_bytes(8_192, 0x1122_3344_5566_7788);
+        let src_file = src_dir.path().join("paced_test.bin");
+        fs::write(&src_file, &payload).unwrap();
+
+        let (sender_pipe, receiver_pipe) = make_pipe_pair(64, 64, None, None);
+        let mut cfg = fast_test_config();
+        cfg.chunk_size = 1024;
+        cfg.tx_pacing = TxPacing {
+            burst_bytes: 60,
+            burst_delay: Duration::from_micros(50),
+        };
+
+        let (tx_s, _rx_s) = mpsc::channel();
+        let (tx_r, _rx_r) = mpsc::channel();
+        let cancel_s = Arc::new(AtomicBool::new(false));
+        let cancel_r = Arc::new(AtomicBool::new(false));
+
+        let dst_path = dst_dir.path().to_path_buf();
+        let cfg_r = cfg.clone();
+        let recv_handle =
+            thread::spawn(move || receive_file(receiver_pipe, &dst_path, &cfg_r, &tx_r, &cancel_r));
+
+        let send_res = send_file(sender_pipe, &src_file, &cfg, &tx_s, &cancel_s).unwrap();
+        let recv_res = recv_handle.join().unwrap().unwrap();
+
+        assert_eq!(send_res.sha256, recv_res.sha256);
+        assert_eq!(send_res.retries, 0);
+        assert_eq!(recv_res.retries, 0);
+        assert_eq!(fs::read(&recv_res.path).unwrap(), payload);
     }
 }

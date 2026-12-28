@@ -66,11 +66,6 @@ jobs:
             targets: x86_64-unknown-linux-gnu
             bin_name: uartdrop
             optional: false
-          - label: macos-universal
-            os: macos-latest
-            targets: aarch64-apple-darwin x86_64-apple-darwin
-            bin_name: uartdrop
-            optional: true
 
     steps:
       - uses: actions/checkout@v4

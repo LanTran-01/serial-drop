@@ -13,7 +13,7 @@ use std::thread;
 use clap::{Parser, Subcommand};
 
 use crate::gui::format_bytes;
-use crate::protocol::{format_sha256, DEFAULT_CHUNK_SIZE, MAX_CHUNK_SIZE, MIN_CHUNK_SIZE};
+use crate::protocol::{format_sha256, TxPacing, DEFAULT_CHUNK_SIZE, MAX_CHUNK_SIZE, MIN_CHUNK_SIZE};
 use crate::serial_io::{list_ports, open_port, SerialConfig, DEFAULT_BAUD_RATE};
 use crate::transfer::{receive_file, send_file, TransferConfig, TransferEvent, DEFAULT_MAX_RETRIES};
 
@@ -43,7 +43,7 @@ enum Command {
         /// Chunk size in bytes (64..=16384, default: 4096)
         #[arg(short, long, default_value_t = DEFAULT_CHUNK_SIZE)]
         chunk_size: u16,
-        /// Maximum retries per chunk before aborting (default: 5)
+        /// Maximum retries per chunk before aborting (default: 10)
         #[arg(short, long, default_value_t = DEFAULT_MAX_RETRIES)]
         retries: u32,
         /// Disable RTS/CTS hardware flow control (for 3-wire TX/RX/GND links)
@@ -223,6 +223,11 @@ fn run_send_cli(
     let transfer_cfg = TransferConfig {
         chunk_size,
         max_retries,
+        tx_pacing: if rts_cts {
+            TxPacing::default()
+        } else {
+            TxPacing::SAFE_3WIRE
+        },
         ..TransferConfig::default()
     };
 
@@ -330,6 +335,18 @@ fn spawn_cli_event_printer(rx: mpsc::Receiver<TransferEvent>) -> thread::JoinHan
                     );
                     let _ = io::stderr().flush();
                     printed_progress = true;
+                }
+                TransferEvent::Retry {
+                    seq,
+                    attempt,
+                    max_retries,
+                    reason,
+                } => {
+                    if printed_progress {
+                        eprintln!();
+                        printed_progress = false;
+                    }
+                    eprintln!("Retry seq={seq} ({attempt}/{max_retries}): {reason}");
                 }
                 TransferEvent::Log(line) => {
                     if printed_progress {
