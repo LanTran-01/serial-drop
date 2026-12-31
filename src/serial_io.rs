@@ -8,8 +8,8 @@ pub const BAUD_RATES: &[u32] = &[57_600, 115_200, 230_400, 460_800, 921_600, 1_5
 /// Default baud rate for transfers (universally reliable across USB-UART adapters).
 pub const DEFAULT_BAUD_RATE: u32 = 115_200;
 
-/// Short per-read timeout so background loops check cancellation flags responsively.
-pub const DEFAULT_PORT_READ_TIMEOUT: Duration = Duration::from_millis(100);
+/// Short per-read timeout so background loops check cancellation flags and drain noise responsively.
+pub const DEFAULT_PORT_READ_TIMEOUT: Duration = Duration::from_millis(25);
 
 /// Write timeout on Windows COM ports (long enough for max-size chunks even at 115200 baud).
 #[cfg(windows)]
@@ -104,14 +104,21 @@ pub fn open_port(cfg: &SerialConfig) -> Result<Box<dyn SerialPort>, serialport::
         .timeout(cfg.read_timeout);
 
     #[cfg(windows)]
-    let port: Box<dyn SerialPort> = {
+    let mut port: Box<dyn SerialPort> = {
         let native = builder.open_native()?;
         configure_windows_comm_buffers(&native, cfg.read_timeout);
         Box::new(native)
     };
 
     #[cfg(not(windows))]
-    let port = builder.open()?;
+    let mut port = builder.open()?;
+
+    // Assert DTR (and RTS when hardware flow control is off) to match standard terminal
+    // apps (TeraTerm/PuTTY) — required by many USB-CDC and isolated serial bridges.
+    let _ = port.write_data_terminal_ready(true);
+    if !cfg.rts_cts {
+        let _ = port.write_request_to_send(true);
+    }
 
     // Flush any stale bytes lingering in OS UART buffers (ignore if unsupported).
     let _ = port.clear(ClearBuffer::All);

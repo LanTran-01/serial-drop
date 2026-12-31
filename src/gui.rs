@@ -17,7 +17,7 @@ use crate::transfer::{
 };
 
 const MAX_LOG_LINES: usize = 500;
-const DEFAULT_GUI_CHUNK_SIZE: u16 = 1024;
+const DEFAULT_GUI_CHUNK_SIZE: u16 = 512;
 const CHUNK_SIZE_OPTIONS: &[u16] = &[128, 256, 512, 1024, 2048, 4096, 8192, 16384];
 
 mod theme {
@@ -401,7 +401,7 @@ impl UartDropApp {
 
         let serial_cfg = SerialConfig::new(self.selected_port.clone(), self.baud_rate, self.rts_cts);
         let tx_pacing = if self.tx_pace && !self.rts_cts {
-            TxPacing::SAFE_3WIRE
+            TxPacing::for_baud(self.baud_rate)
         } else {
             TxPacing::default()
         };
@@ -411,12 +411,21 @@ impl UartDropApp {
             ..TransferConfig::default()
         };
 
+        let pace_label = if tx_pacing.is_enabled() {
+            format!(
+                "ON ({}B / {:.1}ms)",
+                tx_pacing.burst_bytes,
+                tx_pacing.burst_delay.as_secs_f64() * 1000.0
+            )
+        } else {
+            "OFF".to_string()
+        };
+
         self.push_log(format!(
-            "Opening {} at {} baud (8N1, RTS/CTS: {}, TX Pace: {})...",
+            "Opening {} at {} baud (8N1, RTS/CTS: {}, TX Pace: {pace_label})...",
             serial_cfg.port_name,
             serial_cfg.baud_rate,
             if serial_cfg.rts_cts { "ON" } else { "OFF" },
-            if tx_pacing.is_enabled() { "ON" } else { "OFF" },
         ));
 
         let ui_tx = self.msg_tx.clone();
@@ -790,7 +799,7 @@ impl UartDropApp {
                     ui.add_enabled_ui(!self.rts_cts, |ui| {
                         ui.checkbox(&mut self.tx_pace, "TX Pace")
                             .on_hover_text(
-                                "Paces outgoing bursts (60 B / 1.5 ms) to prevent USB-UART chip RX FIFO overruns on 3-wire cables (helps 460800–921600 baud work without RTS/CTS)",
+                                "Baud-aware 62-byte burst pacing with a 3 ms drain gap so small USB-UART silicon RX FIFOs (e.g. FTDI 128 B) flush cleanly on 3-wire cables",
                             );
                     });
                 });

@@ -429,17 +429,40 @@ pub fn format_sha256(digest: &[u8; 32]) -> String {
 pub struct TxPacing {
     /// Maximum bytes written per burst before pausing (`0` disables pacing).
     pub burst_bytes: usize,
-    /// Inter-burst pause allowing small hardware RX FIFOs (e.g. FTDI 128 B / 62 B USB packets) to drain.
+    /// Inter-burst interval (wire transmission time of `burst_bytes` + breathing gap) so small
+    /// USB-UART silicon RX FIFOs (e.g. FTDI FT232R 128 B / 62 B USB packets) drain cleanly.
     pub burst_delay: Duration,
 }
 
 impl TxPacing {
-    /// Safe pacing tuned for 3-wire USB-UART adapters (60-byte burst fits inside a single
-    /// 62-byte FTDI USB packet; 1.5 ms pause exceeds the 1 ms USB Full-Speed polling interval).
-    pub const SAFE_3WIRE: Self = Self {
-        burst_bytes: 60,
-        burst_delay: Duration::from_micros(1500),
-    };
+    /// Burst size tuned to hit the exact 62-byte FTDI USB bulk IN packet threshold (64 B
+    /// USB packet minus 2 modem status bytes) so the receiver's chip flushes immediately on
+    /// the next 1 ms USB poll instead of holding bytes for its 16 ms latency timer.
+    pub const SAFE_BURST_BYTES: usize = 62;
+
+    /// Quiet breathing gap added on top of wire serialization time so USB Full-Speed
+    /// polling (1 ms frames) drains the receiver's silicon FIFO to zero before the next burst.
+    pub const SAFE_BREATHING_GAP_MICROS: u64 = 3_000;
+
+    /// Compute baud-aware safe TX pacing for a 3-wire link (8N1 = 10 bits/byte).
+    ///
+    /// Because `WriteFile` returns immediately after copying into the OS TX buffer, waiting
+    /// `wire_time(burst_bytes, baud) + 3 ms` guarantees the previous burst finishes shifting
+    /// out on the copper wire and gives the receiver's USB-UART RX FIFO a real 3 ms drain
+    /// window without calling `FlushFileBuffers` per burst.
+    pub fn for_baud(baud_rate: u32) -> Self {
+        let baud = u64::from(baud_rate.max(1_200));
+        // 8N1 = 10 bits per byte -> microseconds = burst_bytes * 10 * 1_000_000 / baud
+        let wire_us = (Self::SAFE_BURST_BYTES as u64)
+            .saturating_mul(10_000_000)
+            .div_ceil(baud);
+        // Cap total inter-burst wait to 25 ms so even very low baud rates stay responsive.
+        let total_us = (wire_us + Self::SAFE_BREATHING_GAP_MICROS).min(25_000);
+        Self {
+            burst_bytes: Self::SAFE_BURST_BYTES,
+            burst_delay: Duration::from_micros(total_us),
+        }
+    }
 
     pub fn is_enabled(self) -> bool {
         self.burst_bytes > 0 && !self.burst_delay.is_zero()
@@ -449,7 +472,7 @@ impl TxPacing {
 /// Write a COBS-framed packet to `writer` and flush.
 ///
 /// If `prepend_sync` is true, a leading `0x00` delimiter is emitted first to flush any
-/// stale partial frame on the peer's receiver buffer (useful on initial connect or retries).
+/// stale partial frame or stray noise byte on the peer's receiver buffer.
 pub fn write_packet<W: Write>(
     writer: &mut W,
     packet: &Packet,
@@ -457,14 +480,21 @@ pub fn write_packet<W: Write>(
 ) -> Result<(), ProtocolError> {
     let frame = packet.encode_frame()?;
     if prepend_sync {
-        writer.write_all(&[FRAME_DELIMITER])?;
+        let mut wire = Vec::with_capacity(frame.len() + 1);
+        wire.push(FRAME_DELIMITER);
+        wire.extend_from_slice(&frame);
+        writer.write_all(&wire)?;
+    } else {
+        writer.write_all(&frame)?;
     }
-    writer.write_all(&frame)?;
     writer.flush()?;
     Ok(())
 }
 
-/// Write a COBS-framed packet with optional sub-millisecond/millisecond TX burst pacing.
+/// Write a COBS-framed packet with optional baud-aware TX burst pacing.
+///
+/// Flushes only ONCE after the complete packet is queued (avoiding repeated Windows
+/// `FlushFileBuffers` stalls on every 60-byte burst).
 pub fn write_packet_paced<W: Write>(
     writer: &mut W,
     packet: &Packet,
@@ -488,12 +518,16 @@ pub fn write_packet_paced<W: Write>(
         if cancel.load(Ordering::Relaxed) {
             return Err(ProtocolError::Cancelled);
         }
+        let burst_start = Instant::now();
         writer.write_all(chunk)?;
-        writer.flush()?;
         if chunks.peek().is_some() {
-            wait_precise(pacing.burst_delay, cancel)?;
+            let elapsed = burst_start.elapsed();
+            if let Some(remaining) = pacing.burst_delay.checked_sub(elapsed) {
+                wait_precise(remaining, cancel)?;
+            }
         }
     }
+    writer.flush()?;
     Ok(())
 }
 
@@ -703,6 +737,29 @@ impl<R: Read> FrameReader<R> {
             }
         }
     }
+
+    /// Returns `true` if unread bytes are already buffered or arrive on a single short read,
+    /// non-destructively appending them to `rx_buf`.
+    ///
+    /// Used after a `CorruptFrame` so stray noise terminated by the leading `0x00` sync
+    /// delimiter of a valid incoming packet does not trigger a premature NACK before the
+    /// valid packet sitting right behind it is decoded.
+    pub fn has_more_bytes_incoming(&mut self, cancel: &AtomicBool) -> bool {
+        if self.rx_pos < self.rx_buf.len() {
+            return true;
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return false;
+        }
+        let mut tmp = [0u8; 1024];
+        match self.inner.read(&mut tmp) {
+            Ok(n) if n > 0 => {
+                self.rx_buf.extend_from_slice(&tmp[..n]);
+                true
+            }
+            _ => false,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -824,5 +881,61 @@ mod tests {
         assert_eq!(hex.len(), 64);
         assert!(hex.starts_with("01ab"));
         assert!(hex.ends_with("ff"));
+    }
+
+    #[test]
+    fn tx_pacing_for_baud_and_single_flush_per_packet() {
+        let p_115k = TxPacing::for_baud(115_200);
+        let p_921k = TxPacing::for_baud(921_600);
+        assert_eq!(p_115k.burst_bytes, 62);
+        assert_eq!(p_921k.burst_bytes, 62);
+        // 62B @ 115200 (5.38ms) + 3ms gap = ~8.38ms; @ 921600 (0.67ms) + 3ms gap = ~3.67ms.
+        assert!(p_115k.burst_delay >= Duration::from_micros(8_200));
+        assert!(p_115k.burst_delay <= Duration::from_micros(8_600));
+        assert!(p_921k.burst_delay >= Duration::from_micros(3_500));
+        assert!(p_921k.burst_delay <= Duration::from_micros(3_900));
+
+        struct CountingWriter {
+            bytes: Vec<u8>,
+            writes: usize,
+            flushes: usize,
+        }
+        impl Write for CountingWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.writes += 1;
+                self.bytes.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                self.flushes += 1;
+                Ok(())
+            }
+        }
+
+        let mut writer = CountingWriter {
+            bytes: Vec::new(),
+            writes: 0,
+            flushes: 0,
+        };
+        let pkt = Packet::new(PacketType::Data, 7, vec![0x5a; 1024]);
+        let cancel = AtomicBool::new(false);
+        let fast_pace = TxPacing {
+            burst_bytes: 60,
+            burst_delay: Duration::from_micros(10),
+        };
+        write_packet_paced(&mut writer, &pkt, true, fast_pace, &cancel).unwrap();
+
+        // Must split 1024B frame into 18 bursts, but call flush() ONLY ONCE at the end!
+        assert!(writer.writes >= 17, "expected burst writes, got {}", writer.writes);
+        assert_eq!(
+            writer.flushes, 1,
+            "write_packet_paced must flush once per packet to avoid Windows FlushFileBuffers stalls"
+        );
+        // Verify decoded frame is intact.
+        let mut reader = FrameReader::new(Cursor::new(writer.bytes));
+        let decoded = reader
+            .read_packet(Some(Duration::from_secs(1)), None, &cancel)
+            .unwrap();
+        assert_eq!(decoded, pkt);
     }
 }

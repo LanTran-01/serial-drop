@@ -49,6 +49,9 @@ enum Command {
         /// Disable RTS/CTS hardware flow control (for 3-wire TX/RX/GND links)
         #[arg(long)]
         no_flow_control: bool,
+        /// Disable baud-aware TX burst pacing when flow control is off
+        #[arg(long)]
+        no_pacing: bool,
         /// Path to the file to send
         file: PathBuf,
     },
@@ -104,8 +107,17 @@ fn main() -> ExitCode {
             chunk_size,
             retries,
             no_flow_control,
+            no_pacing,
             file,
-        }) => run_send_cli(port, baud, chunk_size, retries, !no_flow_control, file),
+        }) => run_send_cli(
+            port,
+            baud,
+            chunk_size,
+            retries,
+            !no_flow_control,
+            !no_pacing,
+            file,
+        ),
         Some(Command::Recv {
             port,
             baud,
@@ -204,6 +216,7 @@ fn run_send_cli(
     chunk_size: u16,
     max_retries: u32,
     rts_cts: bool,
+    tx_pace: bool,
     file_path: PathBuf,
 ) -> ExitCode {
     if !(MIN_CHUNK_SIZE..=MAX_CHUNK_SIZE).contains(&chunk_size) {
@@ -223,10 +236,10 @@ fn run_send_cli(
     let transfer_cfg = TransferConfig {
         chunk_size,
         max_retries,
-        tx_pacing: if rts_cts {
-            TxPacing::default()
+        tx_pacing: if !rts_cts && tx_pace {
+            TxPacing::for_baud(baud_rate)
         } else {
-            TxPacing::SAFE_3WIRE
+            TxPacing::default()
         },
         ..TransferConfig::default()
     };

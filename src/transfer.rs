@@ -42,9 +42,9 @@ impl Default for TransferConfig {
         Self {
             chunk_size: DEFAULT_CHUNK_SIZE,
             max_retries: DEFAULT_MAX_RETRIES,
-            ack_timeout: Duration::from_millis(2000),
+            ack_timeout: Duration::from_millis(3000),
             eof_timeout: Duration::from_secs(30),
-            frame_inactivity_timeout: Duration::from_millis(750),
+            frame_inactivity_timeout: Duration::from_millis(1500),
             receiver_idle_timeout: Duration::from_secs(20),
             tx_pacing: TxPacing::default(),
         }
@@ -428,9 +428,10 @@ fn send_and_await_ack<T: Read + Write>(
             );
         }
 
-        let prepend_sync = initial_sync || attempt > 0;
-        if let Err(err) = write_packet_paced(reader.get_mut(), packet, prepend_sync, tx_pacing, cancel)
-        {
+        // Always prepend a 0x00 sync delimiter so any stray noise byte on the wire
+        // between frames cannot corrupt the start of this packet.
+        let _ = initial_sync;
+        if let Err(err) = write_packet_paced(reader.get_mut(), packet, true, tx_pacing, cancel) {
             if matches!(err, ProtocolError::Cancelled) {
                 let _ = write_packet(reader.get_mut(), &Packet::cancel(packet.seq), true);
                 return Err(TransferError::Cancelled);
@@ -438,11 +439,21 @@ fn send_and_await_ack<T: Read + Write>(
             return Err(TransferError::Protocol(err));
         }
 
+        let timeout_reason = if packet.seq == 0 {
+            "ACK timeout (no response to META — verify baud rate & receiver listening)"
+        } else {
+            "ACK timeout"
+        };
+
         let deadline = Instant::now() + ack_timeout;
+        let mut last_corrupt: Option<String> = None;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                last_reason = "ACK timeout".to_string();
+                last_reason = match last_corrupt {
+                    Some(msg) => format!("corrupt response ({msg})"),
+                    None => timeout_reason.to_string(),
+                };
                 break;
             }
 
@@ -473,11 +484,17 @@ fn send_and_await_ack<T: Read + Write>(
                     _ => continue,
                 },
                 Err(ProtocolError::CorruptFrame(msg)) => {
-                    last_reason = format!("corrupt response ({msg})");
-                    break;
+                    // Do not abort the ACK wait immediately: a stray noise byte before the
+                    // peer's leading 0x00 sync delimiter pops as a CorruptFrame right ahead
+                    // of the valid ACK/NACK already sitting in rx_buf or in flight.
+                    last_corrupt = Some(msg);
+                    continue;
                 }
                 Err(ProtocolError::Timeout) | Err(ProtocolError::FrameTimeout) => {
-                    last_reason = "ACK timeout".to_string();
+                    last_reason = match last_corrupt {
+                        Some(msg) => format!("corrupt response ({msg})"),
+                        None => timeout_reason.to_string(),
+                    };
                     break;
                 }
                 Err(ProtocolError::Cancelled) => {
@@ -521,7 +538,9 @@ pub fn receive_file<T: Read + Write>(
         )),
     );
 
-    // 1. Wait indefinitely for META (seq = 0), ignoring stray line noise until META arrives.
+    // 1. Wait indefinitely for META (seq = 0), logging noisy/corrupt frames (rate-limited)
+    //    so baud-rate mismatches or framing errors are visible instead of silent.
+    let mut last_listen_noise_log: Option<Instant> = None;
     let meta = loop {
         match reader.read_packet(None, Some(config.frame_inactivity_timeout), cancel) {
             Ok(pkt) if pkt.packet_type == PacketType::Meta && pkt.seq == 0 => {
@@ -531,7 +550,7 @@ pub fn receive_file<T: Read + Write>(
                         let _ = write_packet(
                             reader.get_mut(),
                             &Packet::error(0, format!("invalid META: {err}")),
-                            false,
+                            true,
                         );
                         emit(events, TransferEvent::Failed(format!("Invalid META: {err}")));
                         return Err(TransferError::Protocol(err));
@@ -539,8 +558,33 @@ pub fn receive_file<T: Read + Write>(
                 }
             }
             Ok(_) => continue,
-            Err(ProtocolError::CorruptFrame(_)) | Err(ProtocolError::FrameTimeout) => {
-                // Ignore line noise while idle and waiting for a sender to begin.
+            Err(ProtocolError::CorruptFrame(reason)) => {
+                let should_log = last_listen_noise_log
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(2));
+                if should_log {
+                    last_listen_noise_log = Some(Instant::now());
+                    emit(
+                        events,
+                        TransferEvent::Log(format!(
+                            "Ignored corrupt bytes while listening ({reason}) — verify baud rate matches sender."
+                        )),
+                    );
+                }
+                continue;
+            }
+            Err(ProtocolError::FrameTimeout) => {
+                let should_log = last_listen_noise_log
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(2));
+                if should_log {
+                    last_listen_noise_log = Some(Instant::now());
+                    emit(
+                        events,
+                        TransferEvent::Log(
+                            "Ignored incomplete frame while listening — verify baud rate matches sender."
+                                .to_string(),
+                        ),
+                    );
+                }
                 continue;
             }
             Err(ProtocolError::Cancelled) => {
@@ -566,7 +610,7 @@ pub fn receive_file<T: Read + Write>(
             let _ = write_packet(
                 reader.get_mut(),
                 &Packet::error(0, format!("failed to create .part file: {err}")),
-                false,
+                true,
             );
             let terror = TransferError::Io(err);
             emit_terminal_error(events, &terror);
@@ -595,7 +639,7 @@ pub fn receive_file<T: Read + Write>(
         )),
     );
 
-    write_packet(reader.get_mut(), &Packet::ack(0), false)?;
+    write_packet(reader.get_mut(), &Packet::ack(0), true)?;
 
     // 2. Receive DATA chunks (seq = 1..=N) and EOF (seq = N + 1)
     let started = Instant::now();
@@ -605,6 +649,7 @@ pub fn receive_file<T: Read + Write>(
     let mut bytes_written = 0u64;
     let mut retries = 0u32;
     let mut seq_retries = 0u32;
+    let mut consecutive_corrupt_skips = 0u32;
     let mut last_nack_sent: Option<(u32, Instant)> = None;
     let nack_cooldown = (config.frame_inactivity_timeout / 4).max(Duration::from_millis(20));
 
@@ -631,175 +676,188 @@ pub fn receive_file<T: Read + Write>(
             Some(config.frame_inactivity_timeout),
             cancel,
         ) {
-            Ok(pkt) => match pkt.packet_type {
-                PacketType::Meta if pkt.seq == 0 && expected_seq == 1 => {
-                    // Sender missed ACK(0); verify identical META and re-ACK.
-                    if let Ok(dup_meta) = MetaPayload::decode(&pkt.payload) {
-                        if dup_meta == meta {
+            Ok(pkt) => {
+                consecutive_corrupt_skips = 0;
+                match pkt.packet_type {
+                    PacketType::Meta if pkt.seq == 0 && expected_seq == 1 => {
+                        // Sender missed ACK(0); verify identical META and re-ACK.
+                        if let Ok(dup_meta) = MetaPayload::decode(&pkt.payload) {
+                            if dup_meta == meta {
+                                retries += 1;
+                                last_activity = Instant::now();
+                                emit(
+                                    events,
+                                    TransferEvent::Log(
+                                        "Received duplicate META (sender missed ACK 0); re-sending ACK(0)..."
+                                            .to_string(),
+                                    ),
+                                );
+                                write_packet(reader.get_mut(), &Packet::ack(0), true)?;
+                            }
+                        }
+                    }
+                    PacketType::Data => {
+                        if pkt.seq == expected_seq && pkt.seq < eof_seq {
+                            let new_total = bytes_written.saturating_add(pkt.payload.len() as u64);
+                            if new_total > meta.file_size {
+                                drop(writer.take());
+                                let msg = format!(
+                                    "received data exceeds declared file size ({new_total} > {})",
+                                    meta.file_size
+                                );
+                                let _ = write_packet(
+                                    reader.get_mut(),
+                                    &Packet::error(pkt.seq, msg.clone()),
+                                    true,
+                                );
+                                let err = TransferError::Protocol(ProtocolError::InvalidPayload(msg));
+                                emit_terminal_error(events, &err);
+                                return Err(err);
+                            }
+
+                            if let Some(ref mut w) = writer {
+                                w.write_all(&pkt.payload)?;
+                            }
+                            bytes_written = new_total;
+                            expected_seq += 1;
+                            seq_retries = 0;
+                            last_nack_sent = None;
+                            last_activity = Instant::now();
+
+                            write_packet(reader.get_mut(), &Packet::ack(pkt.seq), true)?;
+                            emit(
+                                events,
+                                TransferEvent::Progress {
+                                    bytes_transferred: bytes_written,
+                                    total_bytes: meta.file_size,
+                                    elapsed: started.elapsed(),
+                                    retries,
+                                },
+                            );
+                        } else if pkt.seq > 0 && pkt.seq < expected_seq {
+                            // Duplicate chunk (previous ACK was lost); re-ACK without rewriting.
                             retries += 1;
+                            seq_retries += 1;
                             last_activity = Instant::now();
                             emit(
                                 events,
-                                TransferEvent::Log(
-                                    "Received duplicate META (sender missed ACK 0); re-sending ACK(0)..."
-                                        .to_string(),
-                                ),
+                                TransferEvent::Retry {
+                                    seq: pkt.seq,
+                                    attempt: seq_retries,
+                                    max_retries: config.max_retries,
+                                    reason: "duplicate chunk re-ACK".to_string(),
+                                },
                             );
-                            write_packet(reader.get_mut(), &Packet::ack(0), false)?;
-                        }
-                    }
-                }
-                PacketType::Data => {
-                    if pkt.seq == expected_seq && pkt.seq < eof_seq {
-                        let new_total = bytes_written.saturating_add(pkt.payload.len() as u64);
-                        if new_total > meta.file_size {
-                            drop(writer.take());
-                            let msg = format!(
-                                "received data exceeds declared file size ({new_total} > {})",
-                                meta.file_size
-                            );
-                            let _ = write_packet(
+                            write_packet(reader.get_mut(), &Packet::ack(pkt.seq), true)?;
+                        } else {
+                            retries += 1;
+                            write_packet(
                                 reader.get_mut(),
-                                &Packet::error(pkt.seq, msg.clone()),
-                                false,
-                            );
-                            let err = TransferError::Protocol(ProtocolError::InvalidPayload(msg));
-                            emit_terminal_error(events, &err);
-                            return Err(err);
+                                &Packet::nack(expected_seq, "unexpected sequence number"),
+                                true,
+                            )?;
                         }
-
-                        if let Some(ref mut w) = writer {
-                            w.write_all(&pkt.payload)?;
-                        }
-                        bytes_written = new_total;
-                        expected_seq += 1;
-                        seq_retries = 0;
-                        last_nack_sent = None;
-                        last_activity = Instant::now();
-
-                        write_packet(reader.get_mut(), &Packet::ack(pkt.seq), false)?;
-                        emit(
-                            events,
-                            TransferEvent::Progress {
-                                bytes_transferred: bytes_written,
-                                total_bytes: meta.file_size,
-                                elapsed: started.elapsed(),
-                                retries,
-                            },
-                        );
-                    } else if pkt.seq > 0 && pkt.seq < expected_seq {
-                        // Duplicate chunk (previous ACK was lost); re-ACK without rewriting.
-                        retries += 1;
-                        last_activity = Instant::now();
-                        emit(
-                            events,
-                            TransferEvent::Retry {
-                                seq: pkt.seq,
-                                attempt: retries,
-                                max_retries: config.max_retries,
-                                reason: "duplicate chunk re-ACK".to_string(),
-                            },
-                        );
-                        write_packet(reader.get_mut(), &Packet::ack(pkt.seq), false)?;
-                    } else {
-                        retries += 1;
-                        write_packet(
-                            reader.get_mut(),
-                            &Packet::nack(expected_seq, "unexpected sequence number"),
-                            false,
-                        )?;
                     }
-                }
-                PacketType::Eof => {
-                    if pkt.seq == eof_seq
-                        && expected_seq == eof_seq
-                        && bytes_written == meta.file_size
-                    {
-                        emit(events, TransferEvent::VerifyingHash);
-                        emit(
-                            events,
-                            TransferEvent::Log("EOF received; verifying SHA-256 of .part file...".to_string()),
-                        );
-
-                        // Flush, sync, and close `.part` before hashing & renaming (critical on Windows).
-                        if let Some(mut w) = writer.take() {
-                            w.flush()?;
-                            let file = w.into_inner().map_err(io::Error::from)?;
-                            file.sync_data()?;
-                        }
-
-                        let (disk_size, actual_sha256) = compute_file_sha256(&part_path, cancel)?;
-                        if disk_size == meta.file_size && actual_sha256 == meta.sha256 {
-                            fs::rename(&part_path, &final_path)?;
-                            part_guard.disarm();
-                            write_packet(reader.get_mut(), &Packet::ack(eof_seq), false)?;
-
-                            let summary = TransferSummary {
-                                filename: safe_name,
-                                path: final_path,
-                                bytes_transferred: bytes_written,
-                                sha256: actual_sha256,
-                                elapsed: started.elapsed(),
-                                retries,
-                            };
+                    PacketType::Eof => {
+                        if pkt.seq == eof_seq
+                            && expected_seq == eof_seq
+                            && bytes_written == meta.file_size
+                        {
+                            emit(events, TransferEvent::VerifyingHash);
                             emit(
                                 events,
-                                TransferEvent::Log(format!(
-                                    "SHA-256 verified! Saved to '{}'.",
-                                    summary.path.display()
-                                )),
+                                TransferEvent::Log("EOF received; verifying SHA-256 of .part file...".to_string()),
                             );
-                            emit(events, TransferEvent::Completed(summary.clone()));
-                            return Ok(summary);
+
+                            // Flush, sync, and close `.part` before hashing & renaming (critical on Windows).
+                            if let Some(mut w) = writer.take() {
+                                w.flush()?;
+                                let file = w.into_inner().map_err(io::Error::from)?;
+                                file.sync_data()?;
+                            }
+
+                            let (disk_size, actual_sha256) = compute_file_sha256(&part_path, cancel)?;
+                            if disk_size == meta.file_size && actual_sha256 == meta.sha256 {
+                                fs::rename(&part_path, &final_path)?;
+                                part_guard.disarm();
+                                write_packet(reader.get_mut(), &Packet::ack(eof_seq), true)?;
+
+                                let summary = TransferSummary {
+                                    filename: safe_name,
+                                    path: final_path,
+                                    bytes_transferred: bytes_written,
+                                    sha256: actual_sha256,
+                                    elapsed: started.elapsed(),
+                                    retries,
+                                };
+                                emit(
+                                    events,
+                                    TransferEvent::Log(format!(
+                                        "SHA-256 verified! Saved to '{}'.",
+                                        summary.path.display()
+                                    )),
+                                );
+                                emit(events, TransferEvent::Completed(summary.clone()));
+                                return Ok(summary);
+                            } else {
+                                let expected_hex = format_sha256(&meta.sha256);
+                                let actual_hex = format_sha256(&actual_sha256);
+                                drop(part_guard);
+                                let _ = write_packet(
+                                    reader.get_mut(),
+                                    &Packet::error(eof_seq, "SHA-256 mismatch"),
+                                    true,
+                                );
+                                let err = TransferError::HashMismatch {
+                                    expected: expected_hex,
+                                    actual: actual_hex,
+                                };
+                                emit_terminal_error(events, &err);
+                                return Err(err);
+                            }
                         } else {
-                            let expected_hex = format_sha256(&meta.sha256);
-                            let actual_hex = format_sha256(&actual_sha256);
-                            drop(part_guard);
-                            let _ = write_packet(
+                            retries += 1;
+                            write_packet(
                                 reader.get_mut(),
-                                &Packet::error(eof_seq, "SHA-256 mismatch"),
-                                false,
-                            );
-                            let err = TransferError::HashMismatch {
-                                expected: expected_hex,
-                                actual: actual_hex,
-                            };
-                            emit_terminal_error(events, &err);
-                            return Err(err);
+                                &Packet::nack(expected_seq, "premature EOF"),
+                                true,
+                            )?;
                         }
-                    } else {
-                        retries += 1;
-                        write_packet(
-                            reader.get_mut(),
-                            &Packet::nack(expected_seq, "premature EOF"),
-                            false,
-                        )?;
                     }
+                    PacketType::Cancel => {
+                        drop(writer.take());
+                        emit(
+                            events,
+                            TransferEvent::Log(
+                                "Remote peer cancelled the transfer (check sender log for details)."
+                                    .to_string(),
+                            ),
+                        );
+                        emit(events, TransferEvent::Cancelled);
+                        return Err(TransferError::RemoteCancelled);
+                    }
+                    PacketType::Error => {
+                        drop(writer.take());
+                        let err = TransferError::RemoteError(pkt.payload_as_lossy_string());
+                        emit_terminal_error(events, &err);
+                        return Err(err);
+                    }
+                    _ => {}
                 }
-                PacketType::Cancel => {
-                    drop(writer.take());
-                    emit(
-                        events,
-                        TransferEvent::Log(
-                            "Remote peer cancelled the transfer (check sender log for details)."
-                                .to_string(),
-                        ),
-                    );
-                    emit(events, TransferEvent::Cancelled);
-                    return Err(TransferError::RemoteCancelled);
-                }
-                PacketType::Error => {
-                    drop(writer.take());
-                    let err = TransferError::RemoteError(pkt.payload_as_lossy_string());
-                    emit_terminal_error(events, &err);
-                    return Err(err);
-                }
-                _ => {}
-            },
+            }
             Err(ProtocolError::CorruptFrame(reason)) => {
-                // If a single corrupted burst contained stray 0x00 bytes, FrameReader splits it
-                // into several fragments arriving milliseconds apart. Suppress duplicate NACKs
-                // during the cooldown window so we don't trigger a sender NACK storm.
+                // If more bytes are already buffered or arriving immediately behind this 0x00
+                // delimiter, either this fragment was stray inter-frame noise right ahead of a
+                // valid incoming packet OR it is an early piece of a multi-delimiter corrupt
+                // burst. Decode what follows before emitting a NACK!
+                if consecutive_corrupt_skips < 16 && reader.has_more_bytes_incoming(cancel) {
+                    consecutive_corrupt_skips += 1;
+                    continue;
+                }
+                consecutive_corrupt_skips = 0;
+
+                // Suppress duplicate NACKs during the cooldown window so a corrupt burst
+                // cannot trigger a sender NACK storm.
                 let recently_nacked = last_nack_sent
                     .is_some_and(|(seq, at)| seq == expected_seq && at.elapsed() < nack_cooldown);
                 if recently_nacked {
@@ -818,7 +876,7 @@ pub fn receive_file<T: Read + Write>(
                         reason: reason.clone(),
                     },
                 );
-                write_packet(reader.get_mut(), &Packet::nack(expected_seq, reason), false)?;
+                write_packet(reader.get_mut(), &Packet::nack(expected_seq, reason), true)?;
             }
             Err(ProtocolError::FrameTimeout) => {
                 retries += 1;
@@ -834,7 +892,7 @@ pub fn receive_file<T: Read + Write>(
                         reason: reason.clone(),
                     },
                 );
-                write_packet(reader.get_mut(), &Packet::nack(expected_seq, reason), false)?;
+                write_packet(reader.get_mut(), &Packet::nack(expected_seq, reason), true)?;
             }
             Err(ProtocolError::Timeout) => {
                 // Loop top checks idle timeout and aborts cleanly.
@@ -1559,5 +1617,240 @@ mod tests {
         assert_eq!(send_res.retries, 0);
         assert_eq!(recv_res.retries, 0);
         assert_eq!(fs::read(&recv_res.path).unwrap(), payload);
+    }
+
+    #[test]
+    fn ftdi_128b_fifo_and_slow_flush_asymmetric_bidirectional() {
+        // Simulates a realistic asymmetric Windows USB-UART link:
+        // - Every flush() adds a 16 ms FlushFileBuffers / FTDI latency timer penalty.
+        // - Direction B -> A enforces a strict 128-byte silicon RX FIFO that drains at 62 bytes/ms;
+        //   unpaced bursts > 128 bytes overflow and drop 62-byte FTDI packets, while baud-aware
+        //   TxPacing (60B bursts + breathing gap, single flush per packet) must pass with 0 drops!
+        struct SlowFlushPipe {
+            inner: PipeEnd,
+            flush_latency: Duration,
+            flushes: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl Read for SlowFlushPipe {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.inner.read(buf)
+            }
+        }
+        impl Write for SlowFlushPipe {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.inner.write(buf)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                self.flushes.fetch_add(1, Ordering::Relaxed);
+                thread::sleep(self.flush_latency);
+                self.inner.flush()
+            }
+        }
+
+        let payload_ab = deterministic_random_bytes(8_000, 0xaaaa_1111_2222_3333);
+        let payload_ba = deterministic_random_bytes(8_000, 0xbbbb_4444_5555_6666);
+
+        // Direction 1: A -> B (clean link + 16ms flush latency)
+        {
+            let src_dir = TempDir::new().unwrap();
+            let dst_dir = TempDir::new().unwrap();
+            let src_file = src_dir.path().join("a_to_b.bin");
+            fs::write(&src_file, &payload_ab).unwrap();
+
+            let (p_s, p_r) = make_pipe_pair(62, 62, None, None);
+            let flushes_s = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let flushes_r = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let s_io = SlowFlushPipe {
+                inner: p_s,
+                flush_latency: Duration::from_millis(16),
+                flushes: Arc::clone(&flushes_s),
+            };
+            let r_io = SlowFlushPipe {
+                inner: p_r,
+                flush_latency: Duration::from_millis(16),
+                flushes: Arc::clone(&flushes_r),
+            };
+
+            let cfg = TransferConfig {
+                chunk_size: 512,
+                tx_pacing: TxPacing::for_baud(460_800),
+                ..fast_test_config()
+            };
+            let (tx_s, _rx_s) = mpsc::channel();
+            let (tx_r, _rx_r) = mpsc::channel();
+            let cancel_s = Arc::new(AtomicBool::new(false));
+            let cancel_r = Arc::new(AtomicBool::new(false));
+            let dst_path = dst_dir.path().to_path_buf();
+            let cfg_r = cfg.clone();
+            let recv_handle =
+                thread::spawn(move || receive_file(r_io, &dst_path, &cfg_r, &tx_r, &cancel_r));
+
+            let send_res = send_file(s_io, &src_file, &cfg, &tx_s, &cancel_s).unwrap();
+            let recv_res = recv_handle.join().unwrap().unwrap();
+            assert_eq!(send_res.sha256, recv_res.sha256);
+            assert_eq!(send_res.retries, 0);
+            assert_eq!(recv_res.retries, 0);
+            assert_eq!(fs::read(&recv_res.path).unwrap(), payload_ab);
+            // 1 META + 16 DATA + 1 EOF = 18 packets -> must be exactly 18 flushes (not 18 * 9)!
+            assert_eq!(flushes_s.load(Ordering::Relaxed), 18);
+        }
+
+        // Direction 2: B -> A with strict 128-byte silicon RX FIFO + 16ms flush latency!
+        {
+            let src_dir = TempDir::new().unwrap();
+            let dst_dir = TempDir::new().unwrap();
+            let src_file = src_dir.path().join("b_to_a.bin");
+            fs::write(&src_file, &payload_ba).unwrap();
+
+            // Simulate FTDI 128-byte hardware RX FIFO draining at 62 bytes / ms.
+            let mut fifo_level: f64 = 0.0;
+            let mut last_tick = Instant::now();
+            let ftdi_fifo_fault = Box::new(move |input: &[u8], out: &mut Vec<u8>| {
+                let now = Instant::now();
+                let elapsed_ms = now.duration_since(last_tick).as_secs_f64() * 1000.0;
+                last_tick = now;
+                fifo_level = (fifo_level - elapsed_ms * 62.0).max(0.0);
+                if fifo_level + input.len() as f64 > 128.0 {
+                    // Silicon RX FIFO overflow -> drop a 62-byte USB packet!
+                    let keep = input.len().saturating_sub(62);
+                    out.extend_from_slice(&input[..keep]);
+                } else {
+                    fifo_level += input.len() as f64;
+                    out.extend_from_slice(input);
+                }
+            });
+
+            let (p_s, p_r) = make_pipe_pair(62, 62, Some(ftdi_fifo_fault), None);
+            let flushes_s = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let flushes_r = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let s_io = SlowFlushPipe {
+                inner: p_s,
+                flush_latency: Duration::from_millis(16),
+                flushes: Arc::clone(&flushes_s),
+            };
+            let r_io = SlowFlushPipe {
+                inner: p_r,
+                flush_latency: Duration::from_millis(16),
+                flushes: Arc::clone(&flushes_r),
+            };
+
+            let cfg = TransferConfig {
+                chunk_size: 512,
+                ack_timeout: Duration::from_millis(2000),
+                tx_pacing: TxPacing::for_baud(460_800),
+                ..fast_test_config()
+            };
+            let (tx_s, _rx_s) = mpsc::channel();
+            let (tx_r, _rx_r) = mpsc::channel();
+            let cancel_s = Arc::new(AtomicBool::new(false));
+            let cancel_r = Arc::new(AtomicBool::new(false));
+            let dst_path = dst_dir.path().to_path_buf();
+            let cfg_r = cfg.clone();
+            let recv_handle =
+                thread::spawn(move || receive_file(r_io, &dst_path, &cfg_r, &tx_r, &cancel_r));
+
+            let send_res = send_file(s_io, &src_file, &cfg, &tx_s, &cancel_s).unwrap();
+            let recv_res = recv_handle.join().unwrap().unwrap();
+            assert_eq!(send_res.sha256, recv_res.sha256);
+            assert_eq!(send_res.retries, 0, "paced B->A should have 0 FIFO overruns");
+            assert_eq!(recv_res.retries, 0, "paced B->A should have 0 FIFO overruns");
+            assert_eq!(fs::read(&recv_res.path).unwrap(), payload_ba);
+        }
+    }
+
+    #[test]
+    fn stray_noise_between_packets_does_not_corrupt_acks_or_data() {
+        let src_dir = TempDir::new().unwrap();
+        let dst_dir = TempDir::new().unwrap();
+        let payload = deterministic_random_bytes(10_000, 0x3344_5566_7788_99aa);
+        let src_file = src_dir.path().join("noisy_gap.bin");
+        fs::write(&src_file, &payload).unwrap();
+
+        // Inject stray non-zero noise bytes AFTER every packet in BOTH directions.
+        // Because every packet now prepends a 0x00 sync delimiter, the next packet
+        // cleanly discards the stray noise without corrupting ACKs or DATA!
+        let inject_trailing_noise = || -> FaultInjector {
+            Box::new(|input: &[u8], out: &mut Vec<u8>| {
+                out.extend_from_slice(input);
+                // Append stray garbage byte after a frame terminator.
+                if input.ends_with(&[0x00]) {
+                    out.push(0xde);
+                }
+            })
+        };
+
+        let (sender_pipe, receiver_pipe) = make_pipe_pair(
+            256,
+            256,
+            Some(inject_trailing_noise()),
+            Some(inject_trailing_noise()),
+        );
+        let mut cfg = fast_test_config();
+        cfg.chunk_size = 512;
+        let (tx_s, _rx_s) = mpsc::channel();
+        let (tx_r, _rx_r) = mpsc::channel();
+        let cancel_s = Arc::new(AtomicBool::new(false));
+        let cancel_r = Arc::new(AtomicBool::new(false));
+
+        let dst_path = dst_dir.path().to_path_buf();
+        let cfg_r = cfg.clone();
+        let recv_handle =
+            thread::spawn(move || receive_file(receiver_pipe, &dst_path, &cfg_r, &tx_r, &cancel_r));
+
+        let send_res = send_file(sender_pipe, &src_file, &cfg, &tx_s, &cancel_s).unwrap();
+        let recv_res = recv_handle.join().unwrap().unwrap();
+        assert_eq!(send_res.sha256, recv_res.sha256);
+        assert_eq!(send_res.retries, 0, "inter-frame stray noise must not cause retries");
+        assert_eq!(recv_res.retries, 0, "inter-frame stray noise must not trigger bogus NACKs");
+        assert_eq!(fs::read(&recv_res.path).unwrap(), payload);
+    }
+
+    #[test]
+    fn receiver_logs_corrupt_noise_while_listening_then_accepts_valid_meta() {
+        let src_dir = TempDir::new().unwrap();
+        let dst_dir = TempDir::new().unwrap();
+        let payload = b"valid transfer after initial garbage noise on serial wire";
+        let src_file = src_dir.path().join("after_noise.txt");
+        fs::write(&src_file, payload).unwrap();
+
+        let (mut sender_pipe, receiver_pipe) = make_pipe_pair(256, 256, None, None);
+        let cfg = fast_test_config();
+        let (tx_s, _rx_s) = mpsc::channel();
+        let (tx_r, rx_r) = mpsc::channel();
+        let cancel_s = Arc::new(AtomicBool::new(false));
+        let cancel_r = Arc::new(AtomicBool::new(false));
+
+        let dst_path = dst_dir.path().to_path_buf();
+        let cfg_r = cfg.clone();
+        let recv_handle =
+            thread::spawn(move || receive_file(receiver_pipe, &dst_path, &cfg_r, &tx_r, &cancel_r));
+
+        // Send garbage non-COBS frame before real transfer begins.
+        sender_pipe.write_all(&[0xff, 0xaa, 0xbb, 0x00]).unwrap();
+        thread::sleep(Duration::from_millis(40));
+
+        let send_res = send_file(sender_pipe, &src_file, &cfg, &tx_s, &cancel_s).unwrap();
+        let recv_res = recv_handle.join().unwrap().unwrap();
+
+        assert_eq!(send_res.sha256, recv_res.sha256);
+        assert_eq!(fs::read(&recv_res.path).unwrap(), payload);
+
+        let saw_noise_warning = rx_r.try_iter().any(|ev| {
+            matches!(ev, TransferEvent::Log(msg) if msg.contains("Ignored corrupt bytes while listening"))
+        });
+        assert!(
+            saw_noise_warning,
+            "receiver must log corrupt bytes while listening so baud mismatches are never silent"
+        );
+    }
+
+    #[test]
+    fn bidirectional_multi_chunk_sizes_a_to_b_then_b_to_a() {
+        for &chunk_size in &[128u16, 256, 512, 1024, 4096] {
+            let payload_ab = deterministic_random_bytes(12_345, u64::from(chunk_size) * 13);
+            let payload_ba = deterministic_random_bytes(12_345, u64::from(chunk_size) * 29);
+            run_clean_transfer_case(&format!("ab_{chunk_size}.bin"), &payload_ab, chunk_size);
+            run_clean_transfer_case(&format!("ba_{chunk_size}.bin"), &payload_ba, chunk_size);
+        }
     }
 }
